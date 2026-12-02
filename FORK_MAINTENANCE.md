@@ -154,7 +154,7 @@ each silently deletes one side.
 | `go.mod`, `go.sum` | Not changed by the fork | Take upstream's, then `go mod tidy` |
 | `core/core.go` version | Upstream | Always upstream's. The fork number belongs in the tag only |
 | `.github/workflows/*` not named `fork-*` | Upstream | Take upstream's. See [CI](#ci) if the release matrix changed |
-| `README.md` | Upstream, plus the fork notice at the top | Keep the notice, take the rest from upstream |
+| `README.md` | Upstream, plus the fork notice and PROXY protocol section at the top | Keep the fork part, take the rest from upstream. Port changes to `README.ru.md` |
 
 Finish:
 

@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 > **This is a fork of [XTLS/Xray-core](https://github.com/XTLS/Xray-core)** with a per-user speed limiter and extended sniffing (QUIC v2, ClientHello reassembly, BitTorrent uTP/DHT/UDP tracker). See [docs/FORK_NOTES.md](docs/FORK_NOTES.md) and [FORK_MAINTENANCE.md](FORK_MAINTENANCE.md). Please report fork-specific problems here, not upstream.
 
 ## Fork: PROXY protocol only from trusted IPs
@@ -23,9 +25,23 @@ listen xray
     server xray1 198.51.100.20:443 send-proxy-v2
 ```
 
+Add two things to your `config.json`: `acceptProxyProtocol` on the inbound, and the list in the top-level `env` section. `acceptProxyProtocol` alone requires the header from everyone; the list alone does nothing.
+
 ```json
-"streamSettings": { "sockopt": { "acceptProxyProtocol": true } }
+{
+  "env": { "XRAY_PP_TRUSTED": "203.0.113.10,10.0.0.0/8,2001:db8::/32" },
+  "inbounds": [
+    {
+      "port": 443,
+      "protocol": "vless",
+      "settings": {},
+      "streamSettings": { "sockopt": { "acceptProxyProtocol": true } }
+    }
+  ]
+}
 ```
+
+List the address HAProxy uses to connect to Xray. Restart Xray after changing the list. If a panel generates your config and drops `env`, set an ordinary environment variable instead:
 
 ```yaml
 # docker-compose.yml

@@ -16,6 +16,11 @@
    - BitTorrent: uTP, DHT (KRPC), UDP tracker
    - Датаграммы форвардятся без изменений
 
+3. **PROXY protocol только от доверенных IP**
+   - `XRAY_PP_TRUSTED` в секции `env` файла `config.json` или в переменных окружения
+   - Настройка и примеры: [README.ru.md](../README.ru.md)
+   - Код: `transport/internet/proxyproto_policy.go`
+
 ## Изменённые файлы
 
 ### Шейпер (Часть A)
