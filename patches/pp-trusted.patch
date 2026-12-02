@@ -1,0 +1,292 @@
+diff --git a/transport/internet/proxyproto_policy.go b/transport/internet/proxyproto_policy.go
+new file mode 100644
+index 00000000..048d2265
+--- /dev/null
++++ b/transport/internet/proxyproto_policy.go
+@@ -0,0 +1,106 @@
++package internet
++
++import (
++	"context"
++	"net/netip"
++	"os"
++	"strings"
++	"sync"
++
++	"github.com/pires/go-proxyproto"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++)
++
++// ProxyProtocolTrustedEnv names the environment variable that lists the IPs and CIDRs
++// allowed to send a PROXY protocol header, separated by commas. It only matters for
++// inbounds with "acceptProxyProtocol" enabled.
++const ProxyProtocolTrustedEnv = "XRAY_PP_TRUSTED"
++
++// proxyProtocolTrust decides which peers must send a PROXY protocol header.
++type proxyProtocolTrust struct {
++	// restricted is false when the variable is unset or empty: every peer must send
++	// the header then, as in upstream.
++	restricted bool
++	prefixes   []netip.Prefix
++}
++
++var (
++	proxyProtocolTrustOnce   sync.Once
++	proxyProtocolTrustLoaded *proxyProtocolTrust
++)
++
++// proxyProtocolPolicy returns the policy for listeners that accept PROXY protocol. The
++// environment is read once, when the first such listener is created, so that warnings
++// about invalid entries appear at startup.
++func proxyProtocolPolicy() proxyproto.ConnPolicyFunc {
++	proxyProtocolTrustOnce.Do(func() {
++		proxyProtocolTrustLoaded = parseProxyProtocolTrust(os.Getenv(ProxyProtocolTrustedEnv))
++	})
++	return proxyProtocolTrustLoaded.policy
++}
++
++func parseProxyProtocolTrust(list string) *proxyProtocolTrust {
++	t := &proxyProtocolTrust{}
++	for _, item := range strings.Split(list, ",") {
++		item = strings.TrimSpace(item)
++		if item == "" {
++			continue
++		}
++		// Set even if the item is invalid: a typo must not make the listener
++		// accept headers from everyone.
++		t.restricted = true
++		prefix, err := parseTrustedPrefix(item)
++		if err != nil {
++			errors.LogWarningInner(context.Background(), err, "ignoring invalid entry in ", ProxyProtocolTrustedEnv, ": ", item)
++			continue
++		}
++		t.prefixes = append(t.prefixes, prefix)
++	}
++	if t.restricted && len(t.prefixes) == 0 {
++		errors.LogWarning(context.Background(), ProxyProtocolTrustedEnv, " has no valid entries, PROXY protocol headers will not be read from any TCP peer")
++	}
++	return t
++}
++
++// parseTrustedPrefix parses an IP or a CIDR. IPv4-mapped IPv6 becomes plain IPv4, because
++// peers are unmapped before they are matched.
++func parseTrustedPrefix(s string) (netip.Prefix, error) {
++	if !strings.Contains(s, "/") {
++		addr, err := netip.ParseAddr(s)
++		if err != nil {
++			return netip.Prefix{}, err
++		}
++		addr = addr.Unmap().WithZone("")
++		return netip.PrefixFrom(addr, addr.BitLen()), nil
++	}
++	prefix, err := netip.ParsePrefix(s)
++	if err != nil {
++		return netip.Prefix{}, err
++	}
++	if prefix.Addr().Is4In6() {
++		if prefix.Bits() < 96 {
++			return netip.Prefix{}, errors.New("IPv4-mapped prefix is shorter than /96")
++		}
++		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
++	}
++	return prefix.Masked(), nil
++}
++
++func (t *proxyProtocolTrust) policy(opts proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
++	if !t.restricted {
++		return proxyproto.REQUIRE, nil
++	}
++	tcpAddr, ok := opts.Upstream.(*net.TCPAddr)
++	if !ok {
++		return proxyproto.REQUIRE, nil
++	}
++	addr := tcpAddr.AddrPort().Addr().Unmap().WithZone("")
++	for _, prefix := range t.prefixes {
++		if prefix.Contains(addr) {
++			return proxyproto.REQUIRE, nil
++		}
++	}
++	// Never USE: it would let any direct client forge its IP with a header of its own.
++	return proxyproto.SKIP, nil
++}
+diff --git a/transport/internet/proxyproto_policy_test.go b/transport/internet/proxyproto_policy_test.go
+new file mode 100644
+index 00000000..0744ad22
+--- /dev/null
++++ b/transport/internet/proxyproto_policy_test.go
+@@ -0,0 +1,160 @@
++package internet
++
++import (
++	"bytes"
++	"context"
++	"io"
++	gonet "net"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/pires/go-proxyproto"
++)
++
++func TestProxyProtocolPolicy(t *testing.T) {
++	tcp := func(ip string) gonet.Addr { return &gonet.TCPAddr{IP: gonet.ParseIP(ip), Port: 1234} }
++	const list = " 203.0.113.10, 10.1.2.3/8,2001:db8::/32 ,2001:4860::8888"
++	const garbage = "nonsense,1.2.3.4/99,300.1.1.1,,/,::ffff:0:0/90,203.0.113.10"
++
++	for _, tc := range []struct {
++		name string
++		env  string
++		peer gonet.Addr
++		want proxyproto.Policy
++	}{
++		{"unset", "", tcp("198.51.100.1"), proxyproto.REQUIRE},
++		{"only separators", " , ,", tcp("198.51.100.1"), proxyproto.REQUIRE},
++		{"single IPv4", list, tcp("203.0.113.10"), proxyproto.REQUIRE},
++		{"next to single IPv4", list, tcp("203.0.113.11"), proxyproto.SKIP},
++		{"IPv4 CIDR", list, tcp("10.200.0.1"), proxyproto.REQUIRE},
++		{"outside IPv4 CIDR", list, tcp("11.0.0.1"), proxyproto.SKIP},
++		{"IPv6 CIDR", list, tcp("2001:db8:1::5"), proxyproto.REQUIRE},
++		{"single IPv6", list, tcp("2001:4860::8888"), proxyproto.REQUIRE},
++		{"outside IPv6", list, tcp("2001:db9::1"), proxyproto.SKIP},
++		{"mapped peer, plain entry", list, &gonet.TCPAddr{IP: gonet.IPv4(203, 0, 113, 10).To16()}, proxyproto.REQUIRE},
++		{"4-byte peer, mapped entry", "::ffff:203.0.113.10", &gonet.TCPAddr{IP: gonet.IPv4(203, 0, 113, 10).To4()}, proxyproto.REQUIRE},
++		{"mapped CIDR entry", "::ffff:10.0.0.0/104", tcp("10.9.9.9"), proxyproto.REQUIRE},
++		{"outside mapped CIDR entry", "::ffff:10.0.0.0/104", tcp("11.9.9.9"), proxyproto.SKIP},
++		{"link-local peer with zone", "fe80::/10", &gonet.TCPAddr{IP: gonet.ParseIP("fe80::1"), Zone: "eth0"}, proxyproto.REQUIRE},
++		{"valid entry among garbage", garbage, tcp("203.0.113.10"), proxyproto.REQUIRE},
++		{"untrusted peer, garbage", garbage, tcp("1.2.3.4"), proxyproto.SKIP},
++		{"nothing but garbage trusts nobody", "nonsense", tcp("1.2.3.4"), proxyproto.SKIP},
++		{"unix socket", list, &gonet.UnixAddr{Name: "@x", Net: "unix"}, proxyproto.REQUIRE},
++		{"nil address", list, nil, proxyproto.REQUIRE},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := parseProxyProtocolTrust(tc.env).policy(proxyproto.ConnPolicyOptions{Upstream: tc.peer})
++			if err != nil || got != tc.want {
++				t.Fatalf("policy = %v, %v; want %v", got, err, tc.want)
++			}
++		})
++	}
++}
++
++// ppListen opens a system listener with acceptProxyProtocol, as inbounds do, and makes
++// it read the environment afresh.
++func ppListen(t *testing.T, trusted string) gonet.Listener {
++	t.Helper()
++	t.Setenv(ProxyProtocolTrustedEnv, trusted)
++	proxyProtocolTrustOnce = sync.Once{}
++	t.Cleanup(func() { proxyProtocolTrustOnce = sync.Once{} })
++
++	l, err := ListenSystem(context.Background(), &gonet.TCPAddr{IP: gonet.IPv4(127, 0, 0, 1)}, &SocketConfig{AcceptProxyProtocol: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { l.Close() })
++	return l
++}
++
++// ppExchange connects from the given local IP and sends payload. It returns what the
++// server sees: the remote IP, the data and the read error.
++func ppExchange(t *testing.T, l gonet.Listener, from string, payload []byte) (string, []byte, error) {
++	t.Helper()
++	dialer := gonet.Dialer{LocalAddr: &gonet.TCPAddr{IP: gonet.ParseIP(from)}, Timeout: 5 * time.Second}
++	client, err := dialer.Dial("tcp", l.Addr().String())
++	if err != nil {
++		if from != "127.0.0.1" { // macOS only has 127.0.0.1 on the loopback
++			t.Skipf("cannot use %s as a source address: %v", from, err)
++		}
++		t.Fatal(err)
++	}
++	defer client.Close()
++	server, err := l.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++	if _, err := client.Write(payload); err != nil {
++		t.Fatal(err)
++	}
++	if err := client.(*gonet.TCPConn).CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++
++	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	data, readErr := io.ReadAll(server)
++	host, _, err := gonet.SplitHostPort(server.RemoteAddr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	return host, data, readErr
++}
++
++func TestProxyProtocolListener(t *testing.T) {
++	const loopback, other, claimed = "127.0.0.1", "127.0.0.2", "198.51.100.77"
++	body := []byte("hello, this is ordinary client data")
++
++	for name, version := range map[string]byte{"v1": 1, "v2": 2} {
++		header, err := proxyproto.HeaderProxyFromAddrs(version,
++			&gonet.TCPAddr{IP: gonet.ParseIP(claimed), Port: 5555},
++			&gonet.TCPAddr{IP: gonet.ParseIP("192.0.2.1"), Port: 443}).Format()
++		if err != nil {
++			t.Fatal(err)
++		}
++		withHeader := append(bytes.Clone(header), body...)
++
++		checkDirect := func(t *testing.T, l gonet.Listener, from string) {
++			for _, payload := range [][]byte{body, withHeader} {
++				ip, data, err := ppExchange(t, l, from, payload)
++				if err != nil || ip != from || !bytes.Equal(data, payload) {
++					t.Fatalf("sent %q: ip=%s data=%q err=%v", payload, ip, data, err)
++				}
++			}
++		}
++
++		t.Run(name, func(t *testing.T) {
++			l := ppListen(t, loopback)
++			t.Run("trusted with header", func(t *testing.T) {
++				ip, data, err := ppExchange(t, l, loopback, withHeader)
++				if err != nil || ip != claimed || !bytes.Equal(data, body) {
++					t.Fatalf("ip=%s data=%q err=%v", ip, data, err)
++				}
++			})
++			t.Run("trusted without header is rejected", func(t *testing.T) {
++				ip, data, err := ppExchange(t, l, loopback, body)
++				if err == nil || !strings.Contains(err.Error(), "proxyproto") || len(data) != 0 || ip != loopback {
++					t.Fatalf("ip=%s data=%q err=%v", ip, data, err)
++				}
++			})
++			t.Run("direct on the same listener, plain and forged header", func(t *testing.T) {
++				checkDirect(t, l, other)
++			})
++		})
++		// The same check without a second loopback address, so that it runs everywhere.
++		t.Run(name+" direct, plain and forged header", func(t *testing.T) {
++			checkDirect(t, ppListen(t, "203.0.113.10"), loopback)
++		})
++	}
++
++	t.Run("variable unset requires the header from everyone", func(t *testing.T) {
++		l := ppListen(t, "")
++		if _, data, err := ppExchange(t, l, loopback, body); err == nil || len(data) != 0 {
++			t.Fatalf("data=%q err=%v", data, err)
++		}
++	})
++}
+diff --git a/transport/internet/system_listener.go b/transport/internet/system_listener.go
+index b651796d..79cebfa7 100644
+--- a/transport/internet/system_listener.go
++++ b/transport/internet/system_listener.go
+@@ -168,8 +168,7 @@ func (dl *DefaultListener) Listen(ctx context.Context, addr net.Addr, sockopt *S
+ 
+ 	l, err = callback(lc.Listen(ctx, network, address))
+ 	if err == nil && sockopt != nil && sockopt.AcceptProxyProtocol {
+-		policyFunc := func(upstream net.Addr) (proxyproto.Policy, error) { return proxyproto.REQUIRE, nil }
+-		l = &proxyproto.Listener{Listener: l, Policy: policyFunc}
++		l = &proxyproto.Listener{Listener: l, ConnPolicy: proxyProtocolPolicy()} // fork
+ 	}
+ 	return l, err
+ }
