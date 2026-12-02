@@ -218,7 +218,7 @@ jobs:
           gc="all=-l=4"
           case "$GOOS" in
             windows) out=build_assets/xray.exe ;;
-            android) x="$x -checklinkname=0" ;;
+            android) x="$x -checklinkname=0 -extldflags=-Wl,--pack-dyn-relocs=android" ;;
           esac
           case "$GOARCH" in
             mips|mipsle) gc="-l=4" ;;
