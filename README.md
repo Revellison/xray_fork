@@ -1,5 +1,53 @@
 > **This is a fork of [XTLS/Xray-core](https://github.com/XTLS/Xray-core)** with a per-user speed limiter and extended sniffing (QUIC v2, ClientHello reassembly, BitTorrent uTP/DHT/UDP tracker). See [docs/FORK_NOTES.md](docs/FORK_NOTES.md) and [FORK_MAINTENANCE.md](FORK_MAINTENANCE.md). Please report fork-specific problems here, not upstream.
 
+## Fork: PROXY protocol only from trusted IPs
+
+With `acceptProxyProtocol: true` Xray requires a PROXY header from every client, so one port cannot serve both HAProxy and direct clients. `XRAY_PP_TRUSTED` fixes that. It is a comma-separated list of IPs and CIDRs, IPv4 and IPv6, read once at startup:
+
+| `XRAY_PP_TRUSTED` | Peer | PROXY header |
+|---|---|---|
+| unset or empty | any | required (same as upstream) |
+| set | in the list | required; the client IP comes from the header |
+| set | not in the list | not read; the real peer IP is used |
+| set | Unix socket | required (same as upstream) |
+
+Invalid entries are skipped with a warning in the log. If no entry is valid, no TCP peer is trusted. The variable applies to all inbounds with `acceptProxyProtocol`.
+
+HAProxy and direct clients on one port. HAProxy runs at `203.0.113.10`:
+
+```
+# haproxy.cfg
+listen xray
+    mode tcp
+    bind :443
+    server xray1 198.51.100.20:443 send-proxy-v2
+```
+
+```json
+"streamSettings": { "sockopt": { "acceptProxyProtocol": true } }
+```
+
+```yaml
+# docker-compose.yml
+services:
+  xray:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      XRAY_PP_TRUSTED: "203.0.113.10,10.0.0.0/8,2001:db8::/32"
+    volumes:
+      - ./config.json:/usr/local/etc/xray/config.json:ro
+```
+
+Keep `network_mode: host`. With published ports Docker may replace the peer address with its gateway address. Never put that gateway in the list: every client would then count as trusted.
+
+**Why `SKIP` and not `USE`.** With go-proxyproto's `USE` policy the header is optional but honoured, so any direct client could send its own header and forge its IP. `SKIP` never parses it: the bytes of a forged header reach the inbound as ordinary data, and the forged address is never used. List only addresses you control: a listed host can claim any client IP.
+
+To carry the feature to another Xray version: `git apply patches/pp-trusted.patch`.
+
+On Windows, `build.bat` builds Windows, Linux and Android binaries into `build_assets\`. Android needs the NDK.
+
 # Project X
 
 [Project X](https://github.com/XTLS) originates from XTLS protocol, providing a set of network tools such as [Xray-core](https://github.com/XTLS/Xray-core) and [REALITY](https://github.com/XTLS/REALITY).

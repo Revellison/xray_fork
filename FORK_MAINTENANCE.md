@@ -6,12 +6,14 @@ conflicts, changing CI or publishing a release. Feature behaviour and config are
 
 ## What this repository is
 
-[XTLS/Xray-core](https://github.com/XTLS/Xray-core) plus two additions:
+[XTLS/Xray-core](https://github.com/XTLS/Xray-core) plus three additions:
 
 - **Part A, speed limiter:** `app/speedlimit`, `infra/conf/speedlimit.go`, wired in at
   `app/dispatcher/default.go` (`speedlimit.Default().User(...)`, `WrapUp`/`WrapDown`).
 - **Part B, extended sniffing:** QUIC v2, ClientHello reassembly (QUIC and TLS),
   BitTorrent uTP/DHT/UDP tracker, ported from Jolymmiles/Xray-core.
+- **Part C, trusted PROXY protocol sources:** `XRAY_PP_TRUSTED`,
+  `transport/internet/proxyproto_policy.go`. See the README.
 
 ## Fork hooks in upstream files
 
@@ -19,7 +21,7 @@ Fork logic lives in new files. Upstream files carry only these hooks. If a merge
 one, the feature silently stops working, so check them after every sync:
 
 ```bash
-grep -rn "// fork" app/dispatcher/default.go transport/internet/splithttp/ infra/conf/xray.go
+grep -rn "// fork" app/dispatcher/default.go transport/internet/splithttp/ transport/internet/system_listener.go infra/conf/xray.go
 grep -n "applySpeedlimitUploadDefaults\|SetEmbeddedConfig" infra/conf/xray.go
 ```
 
@@ -30,6 +32,9 @@ grep -n "applySpeedlimitUploadDefaults\|SetEmbeddedConfig" infra/conf/xray.go
 | `transport/internet/splithttp/hub.go`, POST branch | `enterPostRead` / `leavePostRead`, **before** the body is read | Stops packet-up uploads stalling a shared connection |
 | `transport/internet/splithttp/upload_queue.go` | `postSlots` field and its `make` | Used by the hook above |
 | `infra/conf/xray.go` | `Speedlimit` field, `Override` branch, `Build` block | Reads the config and sets upload buffer defaults |
+| `transport/internet/system_listener.go`, `Listen` | `ConnPolicy: proxyProtocolPolicy()` | Reads PROXY headers only from `XRAY_PP_TRUSTED` peers |
+
+`patches/pp-trusted.patch` is Part C alone, for `git apply`. Regenerate it when the feature changes.
 
 The heavy exception is the sniffer: `common/protocol/quic/sniff.go`, `tls/sniff.go` and
 `bittorrent/bittorrent.go` are rewritten, not hooked. See the conflict table below.
